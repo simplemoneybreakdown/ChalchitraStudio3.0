@@ -1,0 +1,6 @@
+{
+  "name": "Chalchitra Studio",
+  "description": "Topic-to-MP4 AI video production workspace grounded in YouTube viral research, Google Flow, and Gemini TTS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

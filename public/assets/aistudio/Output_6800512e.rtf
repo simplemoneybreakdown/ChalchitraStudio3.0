@@ -1,0 +1,165 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fnil\fcharset0 Menlo-Regular;}
+{\colortbl;\red255\green255\blue255;\red0\green0\blue0;}
+{\*\expandedcolortbl;;\csgray\c0;}
+\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx560\tx1120\tx1680\tx2240\tx2800\tx3360\tx3920\tx4480\tx5040\tx5600\tx6160\tx6720\pardirnatural\partightenfactor0
+
+\f0\fs22 \cf2 \CocoaLigature0 cd "$HOME/Desktop/flow mcp/flow-mcp" && sed -n '1,130p' src/core.ts && grep -rn -A 25 "function getFlowState" src/\
+import \{ existsSync, mkdirSync, readdirSync, statSync \} from "node:fs";\
+import \{ homedir \} from "node:os";\
+import \{ dirname, isAbsolute, join, relative, resolve \} from "node:path";\
+import \{ z \} from "zod";\
+import \{ assemble, voiceTrack \} from "./assemble.js";\
+import \{ GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini \} from "./gemini.js";\
+import \{ KOKORO_DEFAULT_VOICE, KOKORO_MB, KOKORO_VOICES, kokoroReady, speakWithKokoro \} from "./kokoro.js";\
+import \{ extractFirstFrame, extractFrameAt, extractLastFrame \} from "./chain.js";\
+import \{ burnCaptions, captionedName, captionSetup, previewCaptions, transcribe \} from "./captions.js";\
+import \{ presenter \} from "./presenter.js";\
+import \{ CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration \} from "./flow.js";\
+import \{ JobQueue, type Job \} from "./queue.js";\
+import \{ BIN, COMPUTER, moveToBin \} from "./platform.js";\
+import \{ TECHNIQUES, techniqueById \} from "./techniques.js";\
+\
+export const OUTPUT_ROOT = process.env.FLOW_MCP_OUTPUT ?? join(homedir(), "flow-mcp-out");\
+const words = (s: string) => s.split(/[^a-z0-9]+/i).filter((w) => w.length > 3).map((w) => w.toLowerCase());\
+\
+export const projectDir = (project: string) => resolve(OUTPUT_ROOT, project.replace(/[^\\w.-]+/g, "_"));\
+\
+const sceneSchema = z.object(\{\
+  prompt: z.string().min(1).describe("Full English prompt for one clip: action, shot and camera move, location, style, light, sound."),\
+  type: z.enum(["video", "image"]).default("video"),\
+  model: z\
+    .string()\
+    .optional()\
+    .describe("Model label as shown in Flow, e.g. 'Omni 1.2 Flash' (Flow's default video model since 2026-11-21), 'Veo 3.1 - Lite', 'Nano Banana Pro'. Images default to the newest Nano Banana (Nano Banana 3 since 2026-12-08); video omitted keeps Flow's current model."),\
+  aspect_ratio: z.enum(IMAGE_ASPECTS).optional().describe("Images: 21:9, 16:9, 4:3, 3:2, 5:4, 4:1, 8:1, 9:16, 3:4, 2:3, 4:5, 1:4, 1:8 or 1:1 (all but 16:9, 9:16, 4:3, 3:4 and 1:1 need Nano Banana 3, the default, or 2.1). Video: 16:9 or 9:16 only."),\
+  duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds. Omni 1.2 Flash: any whole second from 3 to 15. Leave it out for Veo 3.1 - Lite."),\
+  resolution: z.enum(["360p", "720p"]).optional().describe("Video resolution. Omni models only."),\
+  max_credits: z.number().int().min(0).default(25).describe("Safety cap: the scene is skipped (nothing spent) if Flow quotes more credits than this."),\
+  variants: z.number().int().min(1).max(4).optional().describe("Outputs per prompt (each one spends credits). Default 1."),\
+  first_frame: z\
+    .string()\
+    .optional()\
+    .describe("First frame: absolute image path, 'asset:<title>' for an image already in the Flow project, or the absolute path of a finished clip (.mp4) to start exactly on its last frame - chain_previous across separate calls."),\
+  first_frame_at: z\
+    .number()\
+    .min(0)\
+    .optional()\
+    .describe("When first_frame is a clip: start from the frame at this second instead of its last frame, e.g. right where the speech ends, so dead time at the end of a take is skipped. Cut that clip at the same second in flow_assemble's `trims` and the join stays invisible."),\
+  last_frame: z\
+    .string()\
+    .optional()\
+    .describe("Last frame: absolute image path, 'asset:<title>', or the absolute path of a finished clip (.mp4) to end exactly where that clip begins. With first_frame set to the clip before, this redoes a middle clip and keeps both cuts invisible."),\
+  reference_images: z\
+    .array(z.string())\
+    .max(3)\
+    .optional()\
+    .describe(\
+      "Reference media: absolute image paths, or 'asset:<title>' for media or characters already in the Flow project. Flow's COMPOSER takes references OR first/last frames on a video scene, never both, so with frames set these are skipped and the job says so. Flow itself can do both via agent mode (save the last frame, Animate it, then add the character).",\
+    ),\
+  download_quality: z.enum(["original", "upscaled"]).optional().describe("'upscaled' fetches 1080p video / 2K image (free, slower). Default original."),\
+  retries: z.number().int().min(0).max(3).default(1).describe("Automatic retries when Flow itself reports the generation failed."),\
+  technique: z.string().optional().describe("Id from flow_techniques (e.g. 'orbit-360'); its exact phrase is appended to the prompt. One per scene."),\
+  on_screen_text: z\
+    .boolean()\
+    .optional()\
+    .describe("Video only: true when words SHOULD appear in the picture (a sign, a title card). By default every video prompt forbids subtitles and on-screen text, because Omni otherwise burns in its own garbled captions."),\
+  outfit: z\
+    .string()\
+    .max(300)\
+    .optional()\
+    .describe("What a referenced character wears in this scene when it differs from their saved look, e.g. 'a plain cream crewneck sweatshirt'. The character lock then keeps face, hair and build but takes the clothes from here."),\
+  reference_previous: z\
+    .boolean()\
+    .optional()\
+    .describe("Use the previous scene's finished image as an extra reference, so this scene inherits its exact drawing of the characters, style and palette. Best way to keep a set of stills on-model."),\
+  chain_previous: z\
+    .boolean()\
+    .optional()\
+    .describe("Continue the previous scene in this call: its last frame becomes this scene's first frame. Not valid on the first scene or together with first_frame."),\
+\});\
+\
+// Raw shapes double as MCP input schemas and, wrapped in z.object, as HTTP body validators.\
+const captionFields = \{\
+  video: z.string().min(1).describe("Absolute path of the video to caption: any MP4 or MOV on this computer, such as a film made with flow_assemble."),\
+  style: z\
+    .enum(["bold", "highlight", "reveal", "clean", "boxed"])\
+    .default("bold")\
+    .describe(\
+      "bold: big capitals, 1-3 words at a time, the spoken word lights up (the short-form look). highlight: the spoken word sits on a coloured block. reveal: words appear as they are said. clean: classic subtitles. boxed: white words on a dark band.",\
+    ),\
+  position: z\
+    .union([z.enum(["bottom", "middle", "top"]), z.number().min(0).max(100)])\
+    .default("bottom")\
+    .describe("bottom, middle or top - or a number for an exact height: how far down the frame the middle of the caption sits, 0 = top edge, 100 = bottom edge."),\
+  size: z\
+    .union([z.enum(["small", "medium", "large"]), z.number().min(40).max(250)])\
+    .default("medium")\
+    .describe("small, medium, large, or a percentage of the style's normal size (100 = medium, 150 = half again as big)."),\
+  lead: z\
+    .number()\
+    .min(-0.5)\
+    .max(0.5)\
+    .optional()\
+    .describe("Seconds the highlight runs ahead of the voice. Default 0.12; raise it if words still light up late, lower it if early."),\
+  color: z.string().regex(/^#[0-9a-fA-F]\{6\}$/).optional().describe("Highlight colour as #RRGGBB, for bold, highlight and reveal."),\
+  letters: z\
+    .enum(["as_said", "capitals", "lowercase"])\
+    .optional()\
+    .describe("as_said keeps normal capitals (sentence starts, names); capitals is the high-energy short-form look; lowercase is the calm, casual look, and names still keep their capital in it. Default: capitals for bold, as_said for the rest."),\
+  names: z\
+    .array(z.string().min(1))\
+    .max(50)\
+    .optional()\
+    .describe("Lowercase only: names to keep capitalised even where they start a sentence (e.g. [\\"Juno\\"]). Names in the middle of a sentence are found by themselves."),\
+  text: z.string().max(50_000).optional().describe("Corrected words, to fix anything misheard. Timings are kept for every word that still matches; a line break starts a new caption."),\
+  words: z\
+    .array(z.object(\{ text: z.string().min(1), start: z.number().min(0), end: z.number().min(0) \}))\
+    .max(5000)\
+    .optional()\
+    .describe("Word timings to use instead of hearing the whole video, e.g. from flow_transcribe on each clip of a joined film, shifted by where each clip starts in it. Use it when the film's own sound (music, a train, crowd) throws the timing off. text still corrects the words on top."),\
+  language: z\
+    .string()\
+    .default("auto")\
+    .describe(\
+      "Spoken language as a code: en, es, fr, de, pt, tr, ja, zh, ar... Pass it whenever you know it. auto detects it (a 60 MB detector downloads once). English uses a 148 MB model; every other language a 574 MB one, each downloaded the first time.",\
+    ),\
+\};\
+\
+export const shapes = \{\
+  status: \{ detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel.") \},\
+  generate: \{\
+    project: z.string().min(1).describe("Folder name for the downloaded clips, e.g. 'HotelPromo'."),\
+    scenes: z.array(sceneSchema).min(1).max(100),\
+  \},\
+  wait: \{\
+    job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),\
+    timeout_seconds: z.number().int().min(5).max(900).default(40).describe("An MCP call returns after at most 40 s whatever this says, so call again until finished is true."),\
+src/flow.ts:26:export async function getFlowState(detailed = false): Promise<FlowState> \{\
+src/flow.ts-27-  const page = await getFlowPage();\
+src/flow.ts-28-  const url = page.url();\
+src/flow.ts-29-  // Signed-out visitors are bounced to the marketing page or Google's sign-in.\
+src/flow.ts-30-  const signedIn = !/\\/about|accounts\\.google\\.com/.test(url);\
+src/flow.ts-31-  const inProject = /\\/project\\//.test(url);\
+src/flow.ts-32-  const state: FlowState = \{ url, signedIn, inProject \};\
+src/flow.ts-33-  if (!signedIn) state.hint = "Not signed in. Run `npm run login` and sign in to Google in the Flow Chrome window.";\
+src/flow.ts-34-  else if (!inProject) state.hint = "Signed in, but no project is open. Open or create a project in the Flow Chrome window.";\
+src/flow.ts-35-  else if (detailed) \{\
+src/flow.ts-36-    state.plan = await page.getByRole("button", \{ name: "Account details" \}).innerText().then((t) => t.trim().split("\\n")[0], () => undefined);\
+src/flow.ts-37-    state.credits_remaining = await readCredits(page).catch(() => undefined);\
+src/flow.ts-38-    state.composer = await settingsTrigger(page).innerText().then((t) => t.replace(/\\s+/g, " ").trim(), () => undefined);\
+src/flow.ts-39-  \}\
+src/flow.ts-40-  return state;\
+src/flow.ts-41-\}\
+src/flow.ts-42-\
+src/flow.ts-43-// Menus close on Escape; the account panel does not and needs its own close button.\
+src/flow.ts-44-async function dismissOverlays(page: Page): Promise<void> \{\
+src/flow.ts-45-  await leaveSideMenu(page);\
+src/flow.ts-46-  await closeWhatsNew(page);\
+src/flow.ts-47-  await page.keyboard.press("Escape");\
+src/flow.ts-48-  const closePanel = page.getByRole("button", \{ name: "Close account panel" \});\
+src/flow.ts-49-  if (await closePanel.isVisible().catch(() => false)) await closePanel.click(\{ timeout: 5000 \}).catch(() => \{\});\
+src/flow.ts-50-  await clearBackdrops(page);\
+src/flow.ts-51-\}\
+}
