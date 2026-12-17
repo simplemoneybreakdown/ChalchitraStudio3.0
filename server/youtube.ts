@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ResearchBrief, TextAnalysisModel, YouTubeSource } from '../src/types.ts';
+import { combineSignals, getActiveAbortSignal, throwIfAborted } from './abortContext.ts';
 import { generateJsonWithGemini, generateTextWithSearch } from './gemini.ts';
 
 export function extractYouTubeVideoId(urlOrId: string): string | null {
@@ -55,7 +56,9 @@ async function fetchYouTubeApiSearch(
       searchUrl.searchParams.set('publishedAfter', publishedAfter);
     }
 
-    const res = await fetch(searchUrl, { signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(searchUrl, {
+      signal: combineSignals(AbortSignal.timeout(15_000), getActiveAbortSignal()),
+    });
     if (!res.ok) {
       throw new Error(`YouTube Data API search failed (${res.status})`);
     }
@@ -75,7 +78,9 @@ async function fetchYouTubeApiSearch(
     statsUrl.searchParams.set('part', 'statistics,snippet');
     statsUrl.searchParams.set('id', ids.join(','));
     statsUrl.searchParams.set('key', apiKey);
-    const statsRes = await fetch(statsUrl, { signal: AbortSignal.timeout(15_000) });
+    const statsRes = await fetch(statsUrl, {
+      signal: combineSignals(AbortSignal.timeout(15_000), getActiveAbortSignal()),
+    });
     const statsJson = statsRes.ok
       ? ((await statsRes.json()) as {
           items?: Array<{
@@ -124,6 +129,7 @@ export async function searchYouTubeSources(options: {
   topic: string;
   angle?: string;
   totalCount?: number;
+  model?: TextAnalysisModel;
 }): Promise<{ sources: YouTubeSource[]; method: 'youtube_api' | 'gemini_search' }> {
   const total = Math.max(2, Math.min(20, options.totalCount ?? 10));
   const allTimeCount = Math.ceil(total * 0.6);
@@ -136,14 +142,17 @@ export async function searchYouTubeSources(options: {
       if (apiSources.length > 0) {
         return { sources: apiSources, method: 'youtube_api' };
       }
-    } catch {
+    } catch (err) {
+      throwIfAborted();
       // Fall through to grounded search if quota exhausted
+      void err;
     }
   }
 
   // Fallback: Gemini Google Search grounding targeting real YouTube watch URLs
   const searchRes = await generateTextWithSearch({
     action: 'YouTube viral research search',
+    model: options.model ?? 'gemini-3.5-flash-lite',
     systemInstruction:
       'Find real, high-performing YouTube videos on the user topic. Do not apply language, view, or date exclusions—return the most-watched all-time videos first, plus top recent viral uploads.',
     prompt: `Find ${total} real YouTube videos about "${query}":
@@ -208,7 +217,7 @@ export async function fetchTranscriptForVideo(videoId: string): Promise<{
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Accept-Language': 'en-US,en;q=0.9',
       },
-      signal: AbortSignal.timeout(12_000),
+      signal: combineSignals(AbortSignal.timeout(12_000), getActiveAbortSignal()),
     });
     if (!res.ok) return { transcript: null };
     const html = await res.text();
@@ -252,7 +261,9 @@ export async function fetchTranscriptForVideo(videoId: string): Promise<{
     }
     captionUrl.searchParams.set('fmt', 'json3');
 
-    const capRes = await fetch(captionUrl, { signal: AbortSignal.timeout(10_000) });
+    const capRes = await fetch(captionUrl, {
+      signal: combineSignals(AbortSignal.timeout(10_000), getActiveAbortSignal()),
+    });
     if (!capRes.ok) return { transcript: null };
     const capJson = (await capRes.json()) as {
       events?: Array<{ segs?: Array<{ utf8?: string }> }>;
@@ -269,7 +280,9 @@ export async function fetchTranscriptForVideo(videoId: string): Promise<{
       title: playerData.videoDetails?.title || parsedTitle,
       channel: playerData.videoDetails?.author,
     };
-  } catch {
+  } catch (err) {
+    throwIfAborted();
+    void err;
     return { transcript: null };
   }
 }

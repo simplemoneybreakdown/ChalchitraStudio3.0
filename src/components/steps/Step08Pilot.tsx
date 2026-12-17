@@ -1,6 +1,7 @@
-import { CheckCircle2, Loader2, Play, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Loader2, Play, ShieldCheck, Square } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
 import type { GeminiVoice, Project, StepId } from '../../types.ts';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
 import { VoiceControl } from '../VoiceControl.tsx';
@@ -21,6 +22,7 @@ export function Step08Pilot({ project, onSaveProject, onGoToStep }: Step08PilotP
   );
   const [running, setRunning] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,11 +43,16 @@ export function Step08Pilot({ project, onSaveProject, onGoToStep }: Step08PilotP
     if (!pilotScene) return;
     setRunning(true);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.runPilot(project.id, pilotScene.id);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Pilot run failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Pilot run failed.');
+      }
     } finally {
       setRunning(false);
     }
@@ -102,6 +109,16 @@ export function Step08Pilot({ project, onSaveProject, onGoToStep }: Step08PilotP
             {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-white" />}
             <span>{running ? 'Rendering Pilot...' : 'Run Pilot Test (~10 cr)'}</span>
           </button>
+          {running && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-xs font-medium hover:bg-amber-100 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -111,6 +128,11 @@ export function Step08Pilot({ project, onSaveProject, onGoToStep }: Step08PilotP
         hasError={Boolean(error)}
       />
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}

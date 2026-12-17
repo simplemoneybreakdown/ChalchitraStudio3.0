@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AssetVersion, Project, Scene, SpendEntry, StepId } from '../src/types.ts';
+import { isAbortError, runWithAbortSignal, throwIfAborted } from './abortContext.ts';
 import { AllAccountsExhaustedError } from './failover.ts';
 import { generateImageOptionsUnified, generateVideo5sUnified } from './flowBridge.ts';
 import { synthesizeVoiceWav } from './gemini.ts';
@@ -10,9 +11,11 @@ import { loadProject, projectMediaDir, resolveInside, saveProject, writeProjectM
 
 const activeRunLoops = new Set<string>();
 const stopSignals = new Set<string>();
+const runControllers = new Map<string, AbortController>();
 
 export function requestProjectStop(projectId: string): void {
   stopSignals.add(projectId);
+  runControllers.get(projectId)?.abort();
 }
 
 export function isStopRequested(projectId: string): boolean {
@@ -218,8 +221,13 @@ export async function generateVideoForScene(
     const latestProject = (await loadProject(projectId)) ?? project;
     const targetScene = latestProject.scenes.find((s) => s.id === sceneId);
     if (targetScene) {
-      targetScene.status = 'failed';
-      targetScene.error = err instanceof Error ? err.message : String(err);
+      if (isAbortError(err)) {
+        targetScene.status = targetScene.videoClip ? 'ready' : 'pending';
+        targetScene.error = undefined;
+      } else {
+        targetScene.status = 'failed';
+        targetScene.error = err instanceof Error ? err.message : String(err);
+      }
       await saveProject(latestProject);
     }
     throw err;
@@ -304,6 +312,7 @@ export async function syncAndStitchProject(projectId: string): Promise<Project> 
   await fs.mkdir(syncedDir, { recursive: true });
 
   for (const scene of scenesToStitch) {
+    throwIfAborted();
     if (!scene.videoClip?.localPath || !scene.audioClip?.localPath) {
       throw new Error(`Scene ${scene.index} is missing video or narration audio.`);
     }
@@ -319,6 +328,7 @@ export async function syncAndStitchProject(projectId: string): Promise<Project> 
     syncedPaths.push(outPath);
   }
 
+  throwIfAborted();
   const finalName = `final-export-${Date.now()}.mp4`;
   const exportsDir = resolveInside(mediaRoot, 'exports');
   await fs.mkdir(exportsDir, { recursive: true });
@@ -344,127 +354,143 @@ export async function runBatchInBackground(
   }
   activeRunLoops.add(projectId);
   stopSignals.delete(projectId);
+  const controller = new AbortController();
+  runControllers.set(projectId, controller);
 
   try {
-    let project = await loadProject(projectId);
-    if (!project) throw new Error('Project not found');
+    await runWithAbortSignal(controller.signal, async () => {
+      let project = await loadProject(projectId);
+      if (!project) throw new Error('Project not found');
 
-    const eligibleScenes =
-      taskType === 'scene_images'
-        ? project.scenes
-        : taskType === 'full_video'
-          ? project.scenes.filter((s) => Boolean(s.selectedImageId))
-          : project.scenes.filter((s) => Boolean(s.videoClip?.localPath));
+      const eligibleScenes =
+        taskType === 'scene_images'
+          ? project.scenes
+          : taskType === 'full_video'
+            ? project.scenes.filter((s) => Boolean(s.selectedImageId))
+            : project.scenes.filter((s) => Boolean(s.videoClip?.localPath));
 
-    if (taskType === 'full_video' && eligibleScenes.length === 0) {
-      throw new Error('No scenes have a selected starting image yet. Generate scene images in Step 06 first.');
-    }
-    if (taskType === 'narration_stitch' && eligibleScenes.length === 0) {
-      throw new Error('No rendered video clips found. Generate video clips before narration and stitching.');
-    }
-
-    const targets = eligibleScenes.filter((s) => {
-      if (taskType === 'scene_images') {
-        return s.imageOptions.length === 0 || Boolean(s.outdatedFlags.image);
+      if (taskType === 'full_video' && eligibleScenes.length === 0) {
+        throw new Error('No scenes have a selected starting image yet. Generate scene images in Step 06 first.');
       }
-      if (taskType === 'full_video') {
-        return !s.videoClip || s.status === 'failed' || Boolean(s.outdatedFlags.video);
+      if (taskType === 'narration_stitch' && eligibleScenes.length === 0) {
+        throw new Error('No rendered video clips found. Generate video clips before narration and stitching.');
       }
-      return !s.audioClip || Boolean(s.outdatedFlags.audio);
+
+      const targets = eligibleScenes.filter((s) => {
+        if (taskType === 'scene_images') {
+          return s.imageOptions.length === 0 || Boolean(s.outdatedFlags.image);
+        }
+        if (taskType === 'full_video') {
+          return !s.videoClip || s.status === 'failed' || Boolean(s.outdatedFlags.video);
+        }
+        return !s.audioClip || Boolean(s.outdatedFlags.audio);
+      });
+
+      const batchTotal = eligibleScenes.length;
+
+      project.job = {
+        running: true,
+        stopRequested: false,
+        taskType,
+        totalUnits: batchTotal,
+        completedUnits: batchTotal - targets.length,
+        currentLabel: `Starting ${taskType.replace('_', ' ')}...`,
+        lastError: undefined,
+        pausedReason: undefined,
+      };
+      project = await saveProject(project);
+
+      for (const scene of targets) {
+        if (stopSignals.has(projectId) || controller.signal.aborted) {
+          const latest = (await loadProject(projectId)) ?? project;
+          latest.job = {
+            ...latest.job,
+            running: false,
+            stopRequested: false,
+            pausedReason: `Stopped by user before Scene ${scene.index}. Click Resume to continue.`,
+          };
+          await saveProject(latest);
+          return;
+        }
+
+        const pre = (await loadProject(projectId)) ?? project;
+        pre.job = {
+          ...pre.job,
+          running: true,
+          stopRequested: stopSignals.has(projectId),
+          currentLabel:
+            taskType === 'scene_images'
+              ? `Generating images for Scene ${scene.index} of ${pre.scenes.length}`
+              : taskType === 'full_video'
+                ? `Rendering 5s video for Scene ${scene.index} of ${pre.scenes.length}`
+                : `Generating narration for Scene ${scene.index} of ${pre.scenes.length}`,
+        };
+        await saveProject(pre);
+
+        if (taskType === 'scene_images') {
+          project = await generateImagesForScene(projectId, scene.id);
+        } else if (taskType === 'full_video') {
+          project = await generateVideoForScene(projectId, scene.id, 9);
+        } else {
+          project = await generateNarrationForScene(projectId, scene.id, 10);
+        }
+
+        project.job.completedUnits = Math.min(
+          batchTotal,
+          project.job.completedUnits + 1,
+        );
+        await saveProject(project);
+      }
+
+      if (taskType === 'narration_stitch') {
+        throwIfAborted(controller.signal);
+        const preStitch = (await loadProject(projectId)) ?? project;
+        preStitch.job.currentLabel = 'Syncing clips & stitching final MP4...';
+        await saveProject(preStitch);
+        project = await syncAndStitchProject(projectId);
+      }
+
+      const doneProject = (await loadProject(projectId)) ?? project;
+      doneProject.job = {
+        running: false,
+        stopRequested: false,
+        taskType,
+        totalUnits: batchTotal,
+        completedUnits: batchTotal,
+        currentLabel: 'Completed',
+      };
+      await saveProject(doneProject);
     });
-
-    const batchTotal = eligibleScenes.length;
-
-    project.job = {
-      running: true,
-      stopRequested: false,
-      taskType,
-      totalUnits: batchTotal,
-      completedUnits: batchTotal - targets.length,
-      currentLabel: `Starting ${taskType.replace('_', ' ')}...`,
-      lastError: undefined,
-      pausedReason: undefined,
-    };
-    project = await saveProject(project);
-
-    for (const scene of targets) {
-      if (stopSignals.has(projectId)) {
-        const latest = (await loadProject(projectId)) ?? project;
+  } catch (err) {
+    const latest = await loadProject(projectId);
+    if (latest) {
+      if (isAbortError(err) || stopSignals.has(projectId) || controller.signal.aborted) {
         latest.job = {
           ...latest.job,
           running: false,
           stopRequested: false,
-          pausedReason: `Paused cleanly before Scene ${scene.index}. Click Resume to continue.`,
+          lastError: undefined,
+          pausedReason: 'Stopped by user. Click Resume to continue from breakpoint.',
         };
-        await saveProject(latest);
-        return;
-      }
-
-      const pre = (await loadProject(projectId)) ?? project;
-      pre.job = {
-        ...pre.job,
-        running: true,
-        stopRequested: stopSignals.has(projectId),
-        currentLabel:
-          taskType === 'scene_images'
-            ? `Generating images for Scene ${scene.index} of ${pre.scenes.length}`
-            : taskType === 'full_video'
-              ? `Rendering 5s video for Scene ${scene.index} of ${pre.scenes.length}`
-              : `Generating narration for Scene ${scene.index} of ${pre.scenes.length}`,
-      };
-      await saveProject(pre);
-
-      if (taskType === 'scene_images') {
-        project = await generateImagesForScene(projectId, scene.id);
-      } else if (taskType === 'full_video') {
-        project = await generateVideoForScene(projectId, scene.id, 9);
       } else {
-        project = await generateNarrationForScene(projectId, scene.id, 10);
+        const msg = err instanceof Error ? err.message : String(err);
+        latest.job = {
+          ...latest.job,
+          running: false,
+          stopRequested: false,
+          lastError: msg,
+          pausedReason:
+            err instanceof AllAccountsExhaustedError
+              ? msg
+              : `Paused at error: ${msg}`,
+        };
       }
-
-      project.job.completedUnits = Math.min(
-        batchTotal,
-        project.job.completedUnits + 1,
-      );
-      await saveProject(project);
-    }
-
-    if (taskType === 'narration_stitch') {
-      const preStitch = (await loadProject(projectId)) ?? project;
-      preStitch.job.currentLabel = 'Syncing clips & stitching final MP4...';
-      await saveProject(preStitch);
-      project = await syncAndStitchProject(projectId);
-    }
-
-    const doneProject = (await loadProject(projectId)) ?? project;
-    doneProject.job = {
-      running: false,
-      stopRequested: false,
-      taskType,
-      totalUnits: batchTotal,
-      completedUnits: batchTotal,
-      currentLabel: 'Completed',
-    };
-    await saveProject(doneProject);
-  } catch (err) {
-    const latest = await loadProject(projectId);
-    if (latest) {
-      const msg = err instanceof Error ? err.message : String(err);
-      latest.job = {
-        ...latest.job,
-        running: false,
-        stopRequested: false,
-        lastError: msg,
-        pausedReason:
-          err instanceof AllAccountsExhaustedError
-            ? msg
-            : `Paused at error: ${msg}`,
-      };
       await saveProject(latest);
     }
   } finally {
     activeRunLoops.delete(projectId);
     stopSignals.delete(projectId);
+    runControllers.delete(projectId);
   }
 }
 

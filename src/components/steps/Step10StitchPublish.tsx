@@ -1,7 +1,10 @@
-import { Check, Copy, Download, Film, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { Check, Copy, Download, Film, Loader2, RefreshCw, Sparkles, Square } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api.ts';
-import type { Project } from '../../types.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
+import type { Project, TextAnalysisModel } from '../../types.ts';
+import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
+import { TextModelSelect } from '../TextModelSelect.tsx';
 
 interface Step10StitchPublishProps {
   project: Project;
@@ -26,7 +29,9 @@ export function Step10StitchPublish({
 }: Step10StitchPublishProps) {
   const [restitching, setRestitching] = useState(false);
   const [genPub, setGenPub] = useState(false);
+  const [pubModel, setPubModel] = useState<TextAnalysisModel>('gemini-3.5-flash-lite');
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const stitchableScenes = project.scenes.filter((s) => Boolean(s.videoClip?.url));
@@ -35,8 +40,11 @@ export function Step10StitchPublish({
   const audioReadyCount = activeScenes.filter((s) => Boolean(s.audioClip) && !s.outdatedFlags.audio).length;
   const estTtsCost = Number((activeScenes.length * 0.005).toFixed(2));
 
+  const batchRunning = project.job.running && project.job.taskType === 'narration_stitch';
+
   async function handleRunNarrationAndStitch() {
     setError(null);
+    setNotice(null);
     try {
       await api.startStitch(project.id);
       await onRefreshProject();
@@ -48,11 +56,16 @@ export function Step10StitchPublish({
   async function handleRestitchFree() {
     setRestitching(true);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.restitchFree(project.id);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Re-stitch failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Re-stitch failed.');
+      }
     } finally {
       setRestitching(false);
     }
@@ -61,11 +74,16 @@ export function Step10StitchPublish({
   async function handleGeneratePublishing() {
     setGenPub(true);
     setError(null);
+    setNotice(null);
     try {
-      const res = await api.generatePublishing(project.id);
+      const res = await api.generatePublishing(project.id, pubModel);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not generate publishing details.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not generate publishing details.');
+      }
     } finally {
       setGenPub(false);
     }
@@ -123,33 +141,55 @@ export function Step10StitchPublish({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {activeScenes.length > 0 && audioReadyCount === activeScenes.length && (
+            <>
+              <button
+                type="button"
+                onClick={handleRestitchFree}
+                disabled={restitching}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${restitching ? 'animate-spin' : ''}`} />
+                <span>{restitching ? 'Re-stitching...' : 'Re-stitch Only (Free)'}</span>
+              </button>
+              {restitching && (
+                <button
+                  type="button"
+                  onClick={() => abortAllActiveRequests()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3 py-2 text-xs font-medium hover:bg-amber-100"
+                >
+                  <Square className="h-3 w-3 fill-amber-950" />
+                  <span>Stop</span>
+                </button>
+              )}
+            </>
+          )}
+          {batchRunning ? (
             <button
               type="button"
-              onClick={handleRestitchFree}
-              disabled={restitching}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-100"
+              onClick={async () => {
+                await api.stopJob(project.id);
+                await onRefreshProject();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-4 py-2 text-xs font-medium hover:bg-amber-100"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${restitching ? 'animate-spin' : ''}`} />
-              <span>Re-stitch Only (Free)</span>
+              <Square className="h-3.5 w-3.5 fill-amber-950" />
+              <span>Stop Voice & Stitch</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRunNarrationAndStitch}
+              disabled={project.job.running || stitchableScenes.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 text-white px-4 py-2 text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span>
+                {isPartialRun
+                  ? `Generate Voice & Stitch (${stitchableScenes.length} Scenes)`
+                  : 'Generate Voice & Stitch MP4'}
+              </span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleRunNarrationAndStitch}
-            disabled={project.job.running || stitchableScenes.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 text-white px-4 py-2 text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
-          >
-            {project.job.running && project.job.taskType === 'narration_stitch' ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Film className="h-3.5 w-3.5" />
-            )}
-            <span>
-              {isPartialRun
-                ? `Generate Voice & Stitch (${stitchableScenes.length} Scenes)`
-                : 'Generate Voice & Stitch MP4'}
-            </span>
-          </button>
         </div>
       </div>
 
@@ -162,6 +202,29 @@ export function Step10StitchPublish({
         </div>
       )}
 
+      <LiveFailoverBanner
+        active={genPub || restitching || batchRunning}
+        label={
+          batchRunning
+            ? project.job.currentLabel || 'Generating voiceover & stitching MP4...'
+            : restitching
+              ? 'Syncing clips & re-stitching MP4...'
+              : 'Generating YouTube publishing kit & thumbnail...'
+        }
+        hasError={Boolean(error)}
+        onStop={() => {
+          abortAllActiveRequests();
+          if (batchRunning) {
+            void api.stopJob(project.id).then(() => onRefreshProject());
+          }
+        }}
+      />
+
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}
@@ -246,6 +309,12 @@ export function Step10StitchPublish({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <TextModelSelect
+              value={pubModel}
+              onChange={setPubModel}
+              disabled={genPub}
+              ariaLabel="Publishing copy generation model"
+            />
             <button
               type="button"
               onClick={handleSkipAndFinish}
@@ -262,6 +331,16 @@ export function Step10StitchPublish({
               {genPub ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
               <span>{genPub ? 'Generating Kit...' : 'Generate Publishing Kit'}</span>
             </button>
+            {genPub && (
+              <button
+                type="button"
+                onClick={() => abortAllActiveRequests()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-xs font-medium hover:bg-amber-100"
+              >
+                <Square className="h-3 w-3 fill-amber-950" />
+                <span>Stop</span>
+              </button>
+            )}
           </div>
         </div>
 

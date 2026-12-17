@@ -8,14 +8,17 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
-import type { ImpactPreview, Project, Scene } from '../../types.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
+import type { ImpactPreview, Project, Scene, TextAnalysisModel } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
+import { TextModelSelect } from '../TextModelSelect.tsx';
 
 interface Step04ScriptProps {
   project: Project;
@@ -28,9 +31,11 @@ function wordCount(text: string): number {
 }
 
 export function Step04Script({ project, onSaveProject, onGoToStep }: Step04ScriptProps) {
+  const [model, setModel] = useState<TextAnalysisModel>('gemini-3.5-flash-lite');
   const [generating, setGenerating] = useState(false);
   const [regenSceneId, setRegenSceneId] = useState<string | null>(null);
   const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({});
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingSceneEdit, setPendingSceneEdit] = useState<{
     sceneId: string;
@@ -40,16 +45,24 @@ export function Step04Script({ project, onSaveProject, onGoToStep }: Step04Scrip
 
   const totalSec = project.scenes.reduce((sum, s) => sum + s.durationSec, 0);
   const targetSec = project.setup.targetLengthSec;
-  const estCost = Number((0.02 + Math.ceil(targetSec / 5) * 0.001).toFixed(2));
+  const estCost =
+    model === 'gemini-4-hydrogen'
+      ? Number((0.02 + Math.ceil(targetSec / 5) * 0.001).toFixed(2))
+      : Number((0.003 + Math.ceil(targetSec / 5) * 0.0003).toFixed(3));
 
   async function handleGenerateScript() {
     setGenerating(true);
     setError(null);
+    setNotice(null);
     try {
-      const res = await api.generateScript(project.id);
+      const res = await api.generateScript(project.id, model);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Script generation failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Script generation failed.');
+      }
     } finally {
       setGenerating(false);
     }
@@ -84,11 +97,16 @@ export function Step04Script({ project, onSaveProject, onGoToStep }: Step04Scrip
   async function handleRegenerateScene(sceneId: string) {
     setRegenSceneId(sceneId);
     setError(null);
+    setNotice(null);
     try {
-      const res = await api.regenerateScene(project.id, sceneId);
+      const res = await api.regenerateScene(project.id, sceneId, undefined, model);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not regenerate scene.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not regenerate scene.');
+      }
     } finally {
       setRegenSceneId(null);
     }
@@ -160,15 +178,33 @@ export function Step04Script({ project, onSaveProject, onGoToStep }: Step04Scrip
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleGenerateScript}
-          disabled={generating}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white px-4 py-2 text-sm font-medium hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-          <span>{project.scenes.length > 0 ? 'Rebuild Full Script' : 'Generate Script & Storyboard'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <TextModelSelect
+            value={model}
+            onChange={setModel}
+            disabled={generating || Boolean(regenSceneId)}
+            ariaLabel="Script generation model"
+          />
+          <button
+            type="button"
+            onClick={handleGenerateScript}
+            disabled={generating}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white px-4 py-2 text-sm font-medium hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            <span>{project.scenes.length > 0 ? 'Rebuild Full Script' : 'Generate Script & Storyboard'}</span>
+          </button>
+          {generating && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-sm font-medium hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <LiveFailoverBanner
@@ -177,6 +213,11 @@ export function Step04Script({ project, onSaveProject, onGoToStep }: Step04Scrip
         hasError={Boolean(error)}
       />
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}
@@ -300,8 +341,18 @@ export function Step04Script({ project, onSaveProject, onGoToStep }: Step04Scrip
                                       regenSceneId === scene.id ? 'animate-spin' : ''
                                     }`}
                                   />
-                                  Regen
+                                  {regenSceneId === scene.id ? 'Regen...' : 'Regen'}
                                 </button>
+                                {regenSceneId === scene.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => abortAllActiveRequests()}
+                                    className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-xs font-medium text-amber-950 hover:bg-amber-100"
+                                  >
+                                    <Square className="h-3 w-3 fill-amber-950" />
+                                    Stop
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleMoveScene(scene.id, -1)}

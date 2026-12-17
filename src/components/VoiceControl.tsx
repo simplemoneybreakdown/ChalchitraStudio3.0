@@ -1,6 +1,7 @@
 import { Loader2, Play, Square, Volume2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../lib/requestManager.ts';
 import { GEMINI_VOICES, type GeminiVoice } from '../types.ts';
 
 interface VoiceControlProps {
@@ -20,6 +21,7 @@ export function VoiceControl({
 }: VoiceControlProps) {
   const [loading, setLoading] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -44,6 +46,7 @@ export function VoiceControl({
     }
 
     setError(null);
+    setNotice(null);
     setLoading(true);
     try {
       const blob = await api.previewVoice(voice, deliveryStyle);
@@ -62,7 +65,11 @@ export function VoiceControl({
       await audio.play();
       setPlaying(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate voice preview.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to generate voice preview.');
+      }
     } finally {
       setLoading(false);
     }
@@ -105,6 +112,17 @@ export function VoiceControl({
             )}
             <span>{loading ? 'Generating...' : playing ? 'Stop Sample' : 'Hear Voice'}</span>
           </button>
+
+          {loading && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
         </div>
         {!compact && (
           <p className="mt-1.5 text-xs text-slate-500 flex items-center gap-1.5">
@@ -127,6 +145,11 @@ export function VoiceControl({
         />
       </div>
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
           {error}

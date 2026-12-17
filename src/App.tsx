@@ -21,6 +21,7 @@ import { Step08Pilot } from './components/steps/Step08Pilot.tsx';
 import { Step09FullVideo } from './components/steps/Step09FullVideo.tsx';
 import { Step10StitchPublish } from './components/steps/Step10StitchPublish.tsx';
 import { api } from './lib/api.ts';
+import { abortAllActiveRequests, useActiveRequests } from './lib/requestManager.ts';
 import type {
   AppSettings,
   Project,
@@ -51,6 +52,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [spendOpen, setSpendOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
+  const activeRequests = useActiveRequests();
 
   const loadWorkspace = useCallback(async (preferredId?: string) => {
     try {
@@ -255,23 +257,34 @@ export default function App() {
         </div>
       </header>
 
-      {/* Live Background Job Banner */}
-      {activeProject?.job.running && (
+      {/* Live Background Job or Foreground Request Banner */}
+      {(activeProject?.job.running || activeRequests.length > 0) && (
         <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex items-center justify-between gap-4 text-sm text-amber-950">
           <div className="flex items-center gap-3 min-w-0">
             <Loader2 className="h-4 w-4 animate-spin text-amber-700 shrink-0" />
-            <span className="font-medium truncate">{activeProject.job.currentLabel || 'Working...'}</span>
-            <span className="font-mono-tabular text-xs text-amber-800 shrink-0">
-              {activeProject.job.completedUnits} of {activeProject.job.totalUnits}
+            <span className="font-medium truncate">
+              {activeProject?.job.running
+                ? activeProject.job.currentLabel || 'Working...'
+                : activeRequests[activeRequests.length - 1]?.label || 'Processing backend request...'}
             </span>
+            {activeProject?.job.running && (
+              <span className="font-mono-tabular text-xs text-amber-800 shrink-0">
+                {activeProject.job.completedUnits} of {activeProject.job.totalUnits}
+              </span>
+            )}
           </div>
           <button
             type="button"
-            onClick={handleStopJob}
+            onClick={() => {
+              abortAllActiveRequests();
+              if (activeProject?.job.running) {
+                void handleStopJob();
+              }
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-amber-300 bg-white text-xs font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap shrink-0"
           >
             <Square className="h-3 w-3 fill-amber-950" />
-            Stop after current
+            Stop
           </button>
         </div>
       )}

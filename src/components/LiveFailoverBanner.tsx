@@ -1,6 +1,7 @@
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Square, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api.ts';
+import { abortAllActiveRequests } from '../lib/requestManager.ts';
 import type { LiveFailoverStatus } from '../types.ts';
 
 interface LiveFailoverBannerProps {
@@ -8,6 +9,7 @@ interface LiveFailoverBannerProps {
   label?: string;
   hasError?: boolean;
   onRetry?: () => void;
+  onStop?: () => void;
 }
 
 export function LiveFailoverBanner({
@@ -15,6 +17,7 @@ export function LiveFailoverBanner({
   label,
   hasError,
   onRetry,
+  onStop,
 }: LiveFailoverBannerProps) {
   const [live, setLive] = useState<LiveFailoverStatus | null>(null);
   const [dismissed, setDismissed] = useState(false);
@@ -64,8 +67,9 @@ export function LiveFailoverBanner({
     };
   }, [active]);
 
+  const wasStopped = Boolean(live?.finalMessage?.toLowerCase().includes('stopped by user'));
   const hadFailoverOrError = Boolean(
-    hasError || live?.attempts.some((a) => a.status === 'failed'),
+    hasError || wasStopped || live?.attempts.some((a) => a.status === 'failed'),
   );
   const showCompletedWithFailover = !active && !dismissed && Boolean(live) && hadFailoverOrError;
 
@@ -73,7 +77,8 @@ export function LiveFailoverBanner({
     return null;
   }
 
-  const allOnCooldown = Boolean(live?.finalMessage?.toLowerCase().includes('cooldown'));
+  const allOnCooldown =
+    !wasStopped && Boolean(live?.finalMessage?.toLowerCase().includes('cooldown'));
 
   async function handleClearCooldowns() {
     setClearing(true);
@@ -94,15 +99,19 @@ export function LiveFailoverBanner({
       className={`rounded-xl border p-3.5 text-xs space-y-2.5 ${
         active
           ? 'border-slate-300 bg-slate-50 text-slate-800'
-          : hasError
-            ? 'border-amber-300 bg-amber-50 text-amber-950'
-            : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+          : wasStopped && !hasError
+            ? 'border-slate-300 bg-slate-50 text-slate-700'
+            : hasError
+              ? 'border-amber-300 bg-amber-50 text-amber-950'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-950'
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 font-medium min-w-0">
           {active ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-900 shrink-0" />
+          ) : wasStopped && !hasError ? (
+            <Square className="h-3 w-3 fill-slate-600 text-slate-600 shrink-0" />
           ) : hasError ? (
             <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
           ) : (
@@ -123,7 +132,23 @@ export function LiveFailoverBanner({
 
         <div className="flex items-center gap-2.5 shrink-0">
           {active && (
-            <span className="font-mono-tabular text-slate-500">{elapsedSec}s elapsed</span>
+            <>
+              <span className="font-mono-tabular text-slate-500">{elapsedSec}s elapsed</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onStop) {
+                    onStop();
+                  } else {
+                    abortAllActiveRequests();
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-950 hover:bg-amber-100"
+              >
+                <Square className="h-2.5 w-2.5 fill-amber-950" />
+                <span>Stop</span>
+              </button>
+            </>
           )}
           {!active && allOnCooldown && (
             <button

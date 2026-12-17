@@ -1,4 +1,5 @@
 import type { FailoverAccount, LiveFailoverStatus } from '../src/types.ts';
+import { getActiveAbortSignal, isAbortError, throwIfAborted } from './abortContext.ts';
 import { appendActivityLog, loadSettings, saveSettings } from './storage.ts';
 
 export const SHORT_COOLDOWN_MS = 60_000;
@@ -224,8 +225,19 @@ export async function runWithFailover<T>(options: {
     throw new AllAccountsExhaustedError(msg);
   }
 
+  const signal = getActiveAbortSignal();
+  throwIfAborted(signal);
+
   const errors: string[] = [];
   for (let i = 0; i < readyCandidates.length; i++) {
+    if (signal?.aborted) {
+      liveFailoverState = {
+        ...liveFailoverState,
+        active: false,
+        finalMessage: 'Stopped by user.',
+      };
+      throwIfAborted(signal);
+    }
     const account = readyCandidates[i];
     liveFailoverState = {
       ...liveFailoverState,
@@ -247,6 +259,7 @@ export async function runWithFailover<T>(options: {
 
     try {
       const result = await options.fn(account);
+      throwIfAborted(signal);
       const completedModel = liveFailoverState.currentModel || options.model;
       liveFailoverState = {
         ...liveFailoverState,
@@ -278,6 +291,21 @@ export async function runWithFailover<T>(options: {
       });
       return { result, account };
     } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        liveFailoverState = {
+          ...liveFailoverState,
+          active: false,
+          finalMessage: 'Stopped by user.',
+          attempts: liveFailoverState.attempts.map((a, idx) =>
+            idx === liveFailoverState.attempts.length - 1
+              ? { ...a, status: 'failed', message: 'Stopped by user.' }
+              : a,
+          ),
+        };
+        const abortErr = new Error('Stopped by user');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const message = err instanceof Error ? err.message : String(err);
       const shortSummary = summarizeProviderError(err);
       errors.push(`${account.nickname}: ${shortSummary}`);

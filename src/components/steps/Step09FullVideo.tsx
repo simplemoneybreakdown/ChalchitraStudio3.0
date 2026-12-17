@@ -1,7 +1,9 @@
 import { ArrowRight, CheckCircle2, Loader2, Play, RefreshCw, Square, AlertCircle } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
 import type { Project, Scene } from '../../types.ts';
+import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
 
 interface Step09FullVideoProps {
   project: Project;
@@ -18,6 +20,7 @@ export function Step09FullVideo({
 }: Step09FullVideoProps) {
   const [busySceneId, setBusySceneId] = useState<string | null>(null);
   const [previewSceneId, setPreviewSceneId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const eligibleScenes = project.scenes.filter((s) => Boolean(s.selectedImageId));
@@ -30,6 +33,7 @@ export function Step09FullVideo({
 
   async function handleStartOrResumeBatch() {
     setError(null);
+    setNotice(null);
     try {
       await api.startVideosBatch(project.id);
       await onRefreshProject();
@@ -41,11 +45,17 @@ export function Step09FullVideo({
   async function handleRegenerateSingle(sceneId: string) {
     setBusySceneId(sceneId);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.generateSceneVideo(project.id, sceneId);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Scene video generation failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+        await onRefreshProject();
+      } else {
+        setError(err instanceof Error ? err.message : 'Scene video generation failed.');
+      }
     } finally {
       setBusySceneId(null);
     }
@@ -92,11 +102,14 @@ export function Step09FullVideo({
           {project.job.running && project.job.taskType === 'full_video' ? (
             <button
               type="button"
-              onClick={() => void api.stopJob(project.id)}
+              onClick={async () => {
+                await api.stopJob(project.id);
+                await onRefreshProject();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-4 py-2 text-xs font-medium hover:bg-amber-100"
             >
               <Square className="h-3.5 w-3.5 fill-amber-950" />
-              Stop After Scene
+              Stop Batch
             </button>
           ) : (
             <button
@@ -142,6 +155,27 @@ export function Step09FullVideo({
         </div>
       )}
 
+      <LiveFailoverBanner
+        active={Boolean(busySceneId) || (project.job.running && project.job.taskType === 'full_video')}
+        label={
+          project.job.running && project.job.taskType === 'full_video'
+            ? project.job.currentLabel || 'Rendering 5s video clips...'
+            : 'Rendering 5s scene video clip...'
+        }
+        hasError={Boolean(error)}
+        onStop={() => {
+          abortAllActiveRequests();
+          if (project.job.running && project.job.taskType === 'full_video') {
+            void api.stopJob(project.id).then(() => onRefreshProject());
+          }
+        }}
+      />
+
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}
@@ -190,8 +224,18 @@ export function Step09FullVideo({
                   ) : (
                     <RefreshCw className="h-3 w-3" />
                   )}
-                  <span>{scene.videoClip ? 'Regenerate' : 'Generate'}</span>
+                  <span>{busySceneId === scene.id ? 'Rendering...' : scene.videoClip ? 'Regenerate' : 'Generate'}</span>
                 </button>
+                {busySceneId === scene.id && (
+                  <button
+                    type="button"
+                    onClick={() => abortAllActiveRequests()}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-950 hover:bg-amber-100"
+                  >
+                    <Square className="h-3 w-3 fill-amber-950" />
+                    <span>Stop</span>
+                  </button>
+                )}
               </div>
             </div>
 

@@ -1,9 +1,12 @@
-import { ArrowRight, BookmarkPlus, Check, Loader2, Sparkles } from 'lucide-react';
+import { ArrowRight, BookmarkPlus, Check, Loader2, Sparkles, Square } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
-import type { ImpactPreview, Project, StyleGuide } from '../../types.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
+import type { ImpactPreview, Project, StyleGuide, TextAnalysisModel } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
+import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
+import { TextModelSelect } from '../TextModelSelect.tsx';
 
 interface Step02StyleProps {
   project: Project;
@@ -15,6 +18,7 @@ export function Step02Style({ project, onSaveProject, onGoToStep }: Step02StyleP
   const [gallery, setGallery] = useState<StyleGuide[]>([]);
   const [draft, setDraft] = useState<StyleGuide>(project.styleGuide);
   const [customPrompt, setCustomPrompt] = useState('');
+  const [model, setModel] = useState<TextAnalysisModel>('gemini-3.5-flash-lite');
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -41,11 +45,15 @@ export function Step02Style({ project, onSaveProject, onGoToStep }: Step02StyleP
     setError(null);
     setMessage(null);
     try {
-      const { style } = await api.generateStyle(customPrompt);
+      const { style } = await api.generateStyle(customPrompt, model);
       setDraft(style);
       setMessage(`Generated structured style guide for "${style.name}". Review or adjust below.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not build custom style guide.');
+      if (isRequestAbortError(err)) {
+        setMessage('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not build custom style guide.');
+      }
     } finally {
       setGenerating(false);
     }
@@ -154,15 +162,23 @@ export function Step02Style({ project, onSaveProject, onGoToStep }: Step02StyleP
           <label className="text-sm font-medium text-slate-900">
             Describe a Custom Look in Plain Language
           </label>
-          <span className="text-xs text-slate-500">Low cost · ~$0.01</span>
+          <span className="text-xs text-slate-500">
+            Est. ~${model === 'gemini-3.5-flash-lite' ? '0.002' : '0.01'}
+          </span>
         </div>
-        <div className="flex flex-wrap sm:flex-nowrap gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <input
             type="text"
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
             placeholder="e.g. Moody 1970s National Geographic film photography with warm Kodachrome grain"
             className="flex-1 min-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+          />
+          <TextModelSelect
+            value={model}
+            onChange={setModel}
+            disabled={generating}
+            ariaLabel="Style generation model"
           />
           <button
             type="button"
@@ -173,8 +189,25 @@ export function Step02Style({ project, onSaveProject, onGoToStep }: Step02StyleP
             {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
             <span>{generating ? 'Building...' : 'Build Style Guide'}</span>
           </button>
+          {generating && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-sm font-medium hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
         </div>
       </div>
+
+      <LiveFailoverBanner
+        active={generating}
+        label="Building visual style guide..."
+        hasError={Boolean(error)}
+        onRetry={() => void handleGenerateFromPlainLanguage()}
+      />
 
       {message && (
         <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">

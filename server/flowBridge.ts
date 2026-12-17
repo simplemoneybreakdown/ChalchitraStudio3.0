@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { AspectRatio, FailoverAccount } from '../src/types.ts';
+import { combineSignals, getActiveAbortSignal, isAbortError, throwIfAborted } from './abortContext.ts';
 import { runWithFailover, updateLiveFailoverModel } from './failover.ts';
 import {
   generateImageWithGeminiAccount,
@@ -71,7 +72,7 @@ async function callFlowApi<T>(
       'x-flow-token': token,
     },
     body: JSON.stringify(body ?? {}),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: combineSignals(AbortSignal.timeout(timeoutMs), getActiveAbortSignal()),
   });
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
@@ -93,7 +94,7 @@ async function uploadToFlow(account: FailoverAccount, absFilePath: string): Prom
       'x-flow-token': token,
     },
     body: new Uint8Array(fileBuffer),
-    signal: AbortSignal.timeout(30_000),
+    signal: combineSignals(AbortSignal.timeout(30_000), getActiveAbortSignal()),
   });
   const data = (await res.json().catch(() => ({}))) as { path?: string; error?: string };
   if (!res.ok || !data.path) {
@@ -109,7 +110,7 @@ async function downloadFlowMedia(account: FailoverAccount, remoteMediaPath: stri
   target.searchParams.set('path', remoteMediaPath);
   const res = await fetch(target, {
     headers: { 'x-flow-token': token },
-    signal: AbortSignal.timeout(60_000),
+    signal: combineSignals(AbortSignal.timeout(60_000), getActiveAbortSignal()),
   });
   if (!res.ok) {
     throw new Error(`Failed to download Flow media (${res.status})`);
@@ -160,7 +161,7 @@ export async function inspectFlowAccount(account: FailoverAccount): Promise<Flow
   try {
     const baseUrl = validateFlowBaseUrl(account.flowUrl);
     const healthRes = await fetch(new URL('/api/health', baseUrl), {
-      signal: AbortSignal.timeout(3_000),
+      signal: combineSignals(AbortSignal.timeout(3_000), getActiveAbortSignal()),
     });
     if (!healthRes.ok) {
       return { reachable: false, error: `Health check HTTP ${healthRes.status}` };
@@ -239,6 +240,7 @@ async function waitForFlowJobs(
   maxPolls = 18,
 ): Promise<FlowWaitJobResult> {
   for (let i = 0; i < maxPolls; i++) {
+    throwIfAborted();
     const res = await callFlowApi<FlowWaitJobResult>(
       account,
       'wait',
@@ -321,52 +323,69 @@ export async function generateImageOptionsUnified(options: {
     sceneIndex: options.sceneIndex,
     fn: async (acc) => {
       if (acc.provider === 'flow_mcp') {
-        updateLiveFailoverModel(
-          'Google Flow',
-          `${acc.nickname}: Checking Flow session & uploading references...`,
-        );
-        await ensureFlowReadyProject(acc);
-        const uploadedRefs: string[] = [];
-        for (const p of (options.referenceImagePaths ?? []).slice(0, 3)) {
-          uploadedRefs.push(await uploadToFlow(acc, p));
-        }
+        const runFlowImages = async () => {
+          updateLiveFailoverModel(
+            'Google Flow',
+            `${acc.nickname}: Checking Flow session & uploading references...`,
+          );
+          await ensureFlowReadyProject(acc);
+          const uploadedRefs: string[] = [];
+          for (const p of (options.referenceImagePaths ?? []).slice(0, 3)) {
+            uploadedRefs.push(await uploadToFlow(acc, p));
+          }
 
-        const genRes = await callFlowApi<{ output_dir?: string; jobs?: FlowJobView[] }>(
-          acc,
-          'generate',
-          {
-            project: 'ChalchitraStudio',
-            scenes: [
-              {
-                type: 'image',
-                prompt: options.prompt,
-                aspect_ratio: options.aspectRatio,
-                variants: count,
-                retries: 1,
-                ...(uploadedRefs.length > 0 ? { reference_images: uploadedRefs } : {}),
-              },
-            ],
-          },
-          30_000,
-        );
+          const genRes = await callFlowApi<{ output_dir?: string; jobs?: FlowJobView[] }>(
+            acc,
+            'generate',
+            {
+              project: 'ChalchitraStudio',
+              scenes: [
+                {
+                  type: 'image',
+                  prompt: options.prompt,
+                  aspect_ratio: options.aspectRatio,
+                  variants: count,
+                  retries: 2,
+                  ...(uploadedRefs.length > 0 ? { reference_images: uploadedRefs } : {}),
+                },
+              ],
+            },
+            30_000,
+          );
 
-        updateLiveFailoverModel(
-          'Google Flow',
-          `${acc.nickname}: Waiting for Flow to render ${count} still(s)...`,
-        );
-        const jobIds = Array.isArray(genRes.jobs)
-          ? genRes.jobs.map((j) => j.id).filter((id): id is string => typeof id === 'string' && id.length > 0)
-          : [];
-        const waitRes = await waitForFlowJobs(acc, jobIds);
-        const { files, credits, model } = extractFlowFilePaths(waitRes, 'Google Flow (Nano Banana)');
-        const images: Array<{ buffer: Buffer; mimeType: string; ext: string }> = [];
-        for (const remotePath of files.slice(0, count)) {
-          const buf = await downloadFlowMedia(acc, remotePath);
-          const ext = path.extname(remotePath).replace('.', '').toLowerCase() || 'png';
-          const mimeType = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/png';
-          images.push({ buffer: buf, mimeType, ext });
+          updateLiveFailoverModel(
+            'Google Flow',
+            `${acc.nickname}: Waiting for Flow to render ${count} still(s)...`,
+          );
+          const jobIds = Array.isArray(genRes.jobs)
+            ? genRes.jobs.map((j) => j.id).filter((id): id is string => typeof id === 'string' && id.length > 0)
+            : [];
+          const waitRes = await waitForFlowJobs(acc, jobIds);
+          const { files, credits, model } = extractFlowFilePaths(waitRes, 'Google Flow (Nano Banana)');
+          const images: Array<{ buffer: Buffer; mimeType: string; ext: string }> = [];
+          for (const remotePath of files.slice(0, count)) {
+            const buf = await downloadFlowMedia(acc, remotePath);
+            const ext = path.extname(remotePath).replace('.', '').toLowerCase() || 'png';
+            const mimeType = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/png';
+            images.push({ buffer: buf, mimeType, ext });
+          }
+          return { images, model, credits, costUsd: 0 };
+        };
+
+        try {
+          return await runFlowImages();
+        } catch (err) {
+          if (isAbortError(err) || getActiveAbortSignal()?.aborted) throw err;
+          const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+          if (msg.includes('tile menu did not open')) {
+            updateLiveFailoverModel(
+              'Google Flow',
+              `${acc.nickname}: Flow tile menu glitch — retrying once before cooldown...`,
+            );
+            return await runFlowImages();
+          }
+          throw err;
         }
-        return { images, model, credits, costUsd: 0 };
       }
 
       // Gemini API fallback

@@ -1,7 +1,8 @@
-import { AlertTriangle, ArrowRight, ExternalLink, FileText, Loader2, Plus, Search, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ExternalLink, FileText, Loader2, Plus, Search, Square, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
 import type {
   ImpactPreview,
   Project,
@@ -11,6 +12,7 @@ import type {
 } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
+import { TextModelSelect } from '../TextModelSelect.tsx';
 
 interface Step03ResearchProps {
   project: Project;
@@ -23,6 +25,7 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
   const [sourceCount, setSourceCount] = useState(10);
   const [customUrl, setCustomUrl] = useState('');
   const [searching, setSearching] = useState(false);
+  const [addingUrl, setAddingUrl] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [lastAction, setLastAction] = useState<'search' | 'analyze'>('analyze');
   const [analysisModel, setAnalysisModel] = useState<TextAnalysisModel>('gemini-3.5-flash-lite');
@@ -51,13 +54,18 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
       const res = await api.searchResearch(project.id, {
         topic: searchQuery,
         totalCount: sourceCount,
+        model: analysisModel,
       });
       await onSaveProject(res.project);
       setNotice(
         `Loaded ${res.project.researchSources.length} videos (${res.method === 'youtube_api' ? 'YouTube Data API' : 'grounded web search'}).`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Research search failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Research search failed.');
+      }
     } finally {
       setSearching(false);
     }
@@ -67,12 +75,20 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
     e.preventDefault();
     if (!customUrl.trim()) return;
     setError(null);
+    setNotice(null);
+    setAddingUrl(true);
     try {
       const res = await api.addResearchUrl(project.id, customUrl);
       await onSaveProject(res.project);
       setCustomUrl('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not add YouTube link.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not add YouTube link.');
+      }
+    } finally {
+      setAddingUrl(false);
     }
   }
 
@@ -84,12 +100,17 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
     setLastAction('analyze');
     setAnalyzing(true);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.analyzeResearch(project.id, analysisModel);
       await onSaveProject(res.project);
       setBriefDraft(res.project.researchBrief);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Analysis failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Analysis failed.');
+      }
     } finally {
       setAnalyzing(false);
     }
@@ -152,6 +173,12 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
               className="w-16 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-mono-tabular"
             />
           </div>
+          <TextModelSelect
+            value={analysisModel}
+            onChange={setAnalysisModel}
+            disabled={searching || analyzing}
+            ariaLabel="Research search model"
+          />
           <button
             type="button"
             onClick={handleSearch}
@@ -161,6 +188,16 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
             {searching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
             <span>{searching ? 'Searching...' : 'Find Viral Videos'}</span>
           </button>
+          {searching && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-sm font-medium hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleAddUrl} className="flex flex-wrap sm:flex-nowrap gap-2 pt-1">
@@ -173,11 +210,22 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
           />
           <button
             type="submit"
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
+            disabled={addingUrl}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            <Plus className="h-3.5 w-3.5" />
-            Add Link
+            {addingUrl ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+            <span>{addingUrl ? 'Adding...' : 'Add Link'}</span>
           </button>
+          {addingUrl && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3 w-3 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
         </form>
       </div>
 
@@ -187,8 +235,14 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
         </p>
       )}
       <LiveFailoverBanner
-        active={searching || analyzing}
-        label={searching ? 'Searching viral YouTube videos...' : 'Analyzing video transcripts...'}
+        active={searching || analyzing || addingUrl}
+        label={
+          searching
+            ? 'Searching viral YouTube videos...'
+            : addingUrl
+              ? 'Fetching YouTube transcript...'
+              : 'Analyzing video transcripts...'
+        }
         hasError={Boolean(error)}
         onRetry={() => (lastAction === 'search' ? void handleSearch() : void handleAnalyze())}
       />
@@ -221,16 +275,13 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
               Source Shortlist · {includedSources.length} selected · {usableTranscripts} with transcripts
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="Transcript analysis model"
+              <TextModelSelect
                 value={analysisModel}
-                onChange={(e) => setAnalysisModel(e.target.value as TextAnalysisModel)}
-                disabled={analyzing}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-              >
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast · Low Cost)</option>
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen (Standard)</option>
-              </select>
+                onChange={setAnalysisModel}
+                disabled={analyzing || searching}
+                ariaLabel="Transcript analysis model"
+                className="py-1.5"
+              />
               <button
                 type="button"
                 onClick={handleAnalyze}
@@ -244,6 +295,16 @@ export function Step03Research({ project, onSaveProject, onGoToStep }: Step03Res
                     : `Analyze Transcripts (~$${analysisModel === 'gemini-3.5-flash-lite' ? '0.005' : '0.02'})`}
                 </span>
               </button>
+              {analyzing && (
+                <button
+                  type="button"
+                  onClick={() => abortAllActiveRequests()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100"
+                >
+                  <Square className="h-3 w-3 fill-amber-950" />
+                  <span>Stop</span>
+                </button>
+              )}
             </div>
           </div>
 

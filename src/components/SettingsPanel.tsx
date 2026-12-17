@@ -1,6 +1,7 @@
-import { ArrowDown, ArrowUp, CheckCircle2, Plus, RefreshCw, Trash2, AlertTriangle } from 'lucide-react';
+import { ArrowDown, ArrowUp, CheckCircle2, Plus, RefreshCw, Square, Trash2, AlertTriangle } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../lib/api.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../lib/requestManager.ts';
 import type { AppSettings, FailoverAccount } from '../types.ts';
 
 interface SettingsPanelProps {
@@ -90,7 +91,11 @@ export function SettingsPanel({ settings, onSettingsUpdated }: SettingsPanelProp
         setErrorMessage(res.status.error || 'Account check failed.');
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Connection test failed.');
+      if (isRequestAbortError(err)) {
+        setStatusMessage('Stopped by user.');
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Connection test failed.');
+      }
     } finally {
       setCheckingId(null);
     }
@@ -245,11 +250,21 @@ export function SettingsPanel({ settings, onSettingsUpdated }: SettingsPanelProp
                     type="button"
                     onClick={() => handleCheck(acc.id)}
                     disabled={checkingId === acc.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${checkingId === acc.id ? 'animate-spin' : ''}`} />
-                    Test
+                    {checkingId === acc.id ? 'Testing...' : 'Test'}
                   </button>
+                  {checkingId === acc.id && (
+                    <button
+                      type="button"
+                      onClick={() => abortAllActiveRequests()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-amber-300 bg-amber-50 text-xs font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap"
+                    >
+                      <Square className="h-3 w-3 fill-amber-950" />
+                      Stop
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>

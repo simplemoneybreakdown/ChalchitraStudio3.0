@@ -1,7 +1,8 @@
-import { ArrowRight, Check, History, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowRight, Check, History, Loader2, Plus, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
 import type { CharacterEntry, ImpactPreview, Project } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
@@ -15,6 +16,7 @@ interface Step05CharactersProps {
 export function Step05Characters({ project, onSaveProject, onGoToStep }: Step05CharactersProps) {
   const [generatingId, setGeneratingId] = useState<string | null>(null);
   const [variantCount, setVariantCount] = useState(2);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingImpact, setPendingImpact] = useState<{
     charId: string;
@@ -46,11 +48,16 @@ export function Step05Characters({ project, onSaveProject, onGoToStep }: Step05C
   async function handleGenerateRefs(charId: string) {
     setGeneratingId(charId);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.generateCharacterRef(project.id, charId, variantCount);
       await onSaveProject({ ...res.project, charactersSkipped: false });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Character reference generation failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Character reference generation failed.');
+      }
     } finally {
       setGeneratingId(null);
     }
@@ -153,6 +160,11 @@ export function Step05Characters({ project, onSaveProject, onGoToStep }: Step05C
         hasError={Boolean(error)}
       />
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}
@@ -205,8 +217,24 @@ export function Step05Characters({ project, onSaveProject, onGoToStep }: Step05C
                     ) : (
                       <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    <span>{ch.options.length > 0 ? 'Regenerate Refs' : 'Generate Reference'}</span>
+                    <span>
+                      {generatingId === ch.id
+                        ? 'Generating...'
+                        : ch.options.length > 0
+                          ? 'Regenerate Refs'
+                          : 'Generate Reference'}
+                    </span>
                   </button>
+                  {generatingId === ch.id && (
+                    <button
+                      type="button"
+                      onClick={() => abortAllActiveRequests()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100"
+                    >
+                      <Square className="h-3 w-3 fill-amber-950" />
+                      <span>Stop</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>

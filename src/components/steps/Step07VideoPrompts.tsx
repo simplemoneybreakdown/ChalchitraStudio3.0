@@ -1,10 +1,12 @@
-import { ArrowRight, Loader2, Sparkles } from 'lucide-react';
+import { ArrowRight, Loader2, Sparkles, Square } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
-import type { ImpactPreview, Project, Scene } from '../../types.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
+import type { ImpactPreview, Project, Scene, TextAnalysisModel } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
+import { TextModelSelect } from '../TextModelSelect.tsx';
 
 interface Step07VideoPromptsProps {
   project: Project;
@@ -17,7 +19,9 @@ export function Step07VideoPrompts({
   onSaveProject,
   onGoToStep,
 }: Step07VideoPromptsProps) {
+  const [model, setModel] = useState<TextAnalysisModel>('gemini-3.5-flash-lite');
   const [generating, setGenerating] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingEdit, setPendingEdit] = useState<{
     sceneId: string;
@@ -28,11 +32,16 @@ export function Step07VideoPrompts({
   async function handleGenerateAll() {
     setGenerating(true);
     setError(null);
+    setNotice(null);
     try {
-      const res = await api.generateVideoPrompts(project.id);
+      const res = await api.generateVideoPrompts(project.id, model);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not generate video prompts.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not generate video prompts.');
+      }
     } finally {
       setGenerating(false);
     }
@@ -81,25 +90,44 @@ export function Step07VideoPrompts({
             )}
           </p>
           <p className="mt-0.5">
-            Each prompt directs camera and subject motion from the scene's chosen starting image (~$0.01 est.).
+            Each prompt directs camera and subject motion from the scene's chosen starting image (~$
+            {model === 'gemini-3.5-flash-lite' ? '0.002' : '0.01'} est.).
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleGenerateAll}
-          disabled={generating}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white px-4 py-2 text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
-        >
-          {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-          <span>
-            {generating
-              ? 'Writing Prompts...'
-              : isPartialRun
-                ? `Generate Prompts (${generatedScenes.length} Scenes)`
-                : 'Generate Motion Prompts'}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <TextModelSelect
+            value={model}
+            onChange={setModel}
+            disabled={generating}
+            ariaLabel="Motion prompt generation model"
+          />
+          <button
+            type="button"
+            onClick={handleGenerateAll}
+            disabled={generating}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white px-4 py-2 text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
+          >
+            {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            <span>
+              {generating
+                ? 'Writing Prompts...'
+                : isPartialRun
+                  ? `Generate Prompts (${generatedScenes.length} Scenes)`
+                  : 'Generate Motion Prompts'}
+            </span>
+          </button>
+          {generating && (
+            <button
+              type="button"
+              onClick={() => abortAllActiveRequests()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 px-3.5 py-2 text-xs font-medium hover:bg-amber-100"
+            >
+              <Square className="h-3 w-3 fill-amber-950" />
+              <span>Stop</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {isPartialRun && (
@@ -118,6 +146,11 @@ export function Step07VideoPrompts({
         hasError={Boolean(error)}
       />
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}

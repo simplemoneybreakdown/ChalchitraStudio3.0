@@ -1,7 +1,8 @@
-import { ArrowRight, Check, Copy, History, Loader2, Pause, Play, Plus, RefreshCw } from 'lucide-react';
+import { ArrowRight, Check, Copy, History, Loader2, Pause, Play, Plus, RefreshCw, Square } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api.ts';
 import { applyOutdatedFlags, computeImpactPreview } from '../../lib/dependencies.ts';
+import { abortAllActiveRequests, isRequestAbortError } from '../../lib/requestManager.ts';
 import type { ImpactPreview, Project, Scene } from '../../types.ts';
 import { ImpactDialog } from '../ImpactDialog.tsx';
 import { LiveFailoverBanner } from '../LiveFailoverBanner.tsx';
@@ -21,6 +22,7 @@ export function Step06Images({
 }: Step06ImagesProps) {
   const [busySceneId, setBusySceneId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pauseRequested, setPauseRequested] = useState(false);
   const [advanceAfterPause, setAdvanceAfterPause] = useState(false);
@@ -74,6 +76,7 @@ export function Step06Images({
 
   async function handleStartBatch() {
     setError(null);
+    setNotice(null);
     try {
       await api.startImagesBatch(project.id);
       await onRefreshProject();
@@ -85,11 +88,16 @@ export function Step06Images({
   async function handleGenerateOne(sceneId: string, optionCount?: number) {
     setBusySceneId(sceneId);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.generateSceneImages(project.id, sceneId, optionCount);
       await onSaveProject(res.project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Image generation failed.');
+      if (isRequestAbortError(err)) {
+        setNotice('Stopped by user.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Image generation failed.');
+      }
     } finally {
       setBusySceneId(null);
     }
@@ -284,8 +292,20 @@ export function Step06Images({
             : 'Generating scene image options...'
         }
         hasError={Boolean(error)}
+        onStop={() => {
+          abortAllActiveRequests();
+          if (batchRunning) {
+            setPauseRequested(true);
+            void api.stopJob(project.id).then(() => onRefreshProject());
+          }
+        }}
       />
 
+      {notice && (
+        <p className="text-xs text-slate-700 bg-slate-100 border border-slate-200 rounded-lg px-3 py-2">
+          {notice}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
           {error}
@@ -350,6 +370,16 @@ export function Step06Images({
                     {isBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                     <span>{scene.imageOptions.length > 0 ? 'Regen All' : 'Generate'}</span>
                   </button>
+                  {busySceneId === scene.id && (
+                    <button
+                      type="button"
+                      onClick={() => abortAllActiveRequests()}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-950 hover:bg-amber-100"
+                    >
+                      <Square className="h-3 w-3 fill-amber-950" />
+                      <span>Stop</span>
+                    </button>
+                  )}
                 </div>
               </div>
 

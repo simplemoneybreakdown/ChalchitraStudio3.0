@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import type { AspectRatio, FailoverAccount, GeminiVoice } from '../src/types.ts';
+import { combineSignals, getActiveAbortSignal, isAbortError, throwIfAborted } from './abortContext.ts';
 import { runWithFailover, updateLiveFailoverModel } from './failover.ts';
 import { resolveEnvGeminiKey, VOICE_CACHE_DIR } from './storage.ts';
 
@@ -34,12 +35,17 @@ export async function testGeminiEnvAccount(account: FailoverAccount): Promise<{
     };
   }
   try {
+    const signal = getActiveAbortSignal();
+    throwIfAborted(signal);
     const ai = createGeminiClient(key, 15_000);
-    await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input: 'Reply with OK.',
-      store: false,
-    });
+    await ai.interactions.create(
+      {
+        model: 'gemini-3.5-flash-lite',
+        input: 'Reply with OK.',
+        store: false,
+      },
+      signal ? { signal } : undefined,
+    );
     return {
       reachable: true,
       signedIn: true,
@@ -47,6 +53,7 @@ export async function testGeminiEnvAccount(account: FailoverAccount): Promise<{
       creditsLeft: null,
     };
   } catch (err) {
+    if (getActiveAbortSignal()?.aborted || isAbortError(err)) throw err;
     return {
       reachable: false,
       signedIn: false,
@@ -68,6 +75,7 @@ export function createGeminiClient(apiKey: string, timeoutMs = 22_000): GoogleGe
 }
 
 function shouldFallbackToLiteModel(err: unknown): boolean {
+  if (getActiveAbortSignal()?.aborted || isAbortError(err)) return false;
   const msg = String(err instanceof Error ? err.message : err).toLowerCase();
   return (
     msg.includes('429') ||
@@ -109,7 +117,7 @@ export async function generateJsonWithGemini<T>(options: {
   model?: string;
   allowLiteFallback?: boolean;
 }): Promise<{ data: T; account: FailoverAccount; model: string }> {
-  const primaryModel = options.model ?? 'gemini-4-hydrogen';
+  const primaryModel = options.model ?? 'gemini-3.5-flash-lite';
   const allowFallback = options.allowLiteFallback !== false && primaryModel !== 'gemini-3.5-flash-lite';
 
   const { result, account } = await runWithFailover({
@@ -119,18 +127,23 @@ export async function generateJsonWithGemini<T>(options: {
     fn: async (acc) => {
       const apiKey = getKeyFromAccount(acc);
       const ai = createGeminiClient(apiKey);
+      const signal = getActiveAbortSignal();
       const runCall = async (targetModel: string): Promise<T> => {
-        const interaction = await ai.interactions.create({
-          model: targetModel,
-          input: options.prompt,
-          system_instruction: options.systemInstruction,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: options.schema,
+        throwIfAborted(signal);
+        const interaction = await ai.interactions.create(
+          {
+            model: targetModel,
+            input: options.prompt,
+            system_instruction: options.systemInstruction,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: options.schema,
+            },
+            store: false,
           },
-          store: false,
-        });
+          signal ? { signal } : undefined,
+        );
         const text = interaction.output_text?.trim();
         if (!text) {
           throw new Error('Gemini returned empty JSON output.');
@@ -162,8 +175,8 @@ export async function generateTextWithSearch(options: {
   prompt: string;
   systemInstruction?: string;
   model?: string;
-}): Promise<{ text: string; citations: Array<{ url: string; title?: string }>; account: FailoverAccount }> {
-  const primaryModel = options.model ?? 'gemini-4-hydrogen';
+}): Promise<{ text: string; citations: Array<{ url: string; title?: string }>; account: FailoverAccount; model: string }> {
+  const primaryModel = options.model ?? 'gemini-3.5-flash-lite';
   const { result, account } = await runWithFailover({
     allowedProviders: ['gemini_env'],
     action: options.action,
@@ -171,14 +184,19 @@ export async function generateTextWithSearch(options: {
     fn: async (acc) => {
       const apiKey = getKeyFromAccount(acc);
       const ai = createGeminiClient(apiKey);
+      const signal = getActiveAbortSignal();
       const runSearch = async (targetModel: string) => {
-        const interaction = await ai.interactions.create({
-          model: targetModel,
-          input: options.prompt,
-          system_instruction: options.systemInstruction,
-          tools: [{ type: 'google_search' }],
-          store: false,
-        });
+        throwIfAborted(signal);
+        const interaction = await ai.interactions.create(
+          {
+            model: targetModel,
+            input: options.prompt,
+            system_instruction: options.systemInstruction,
+            tools: [{ type: 'google_search' }],
+            store: false,
+          },
+          signal ? { signal } : undefined,
+        );
         const citations: Array<{ url: string; title?: string }> = [];
         for (const step of interaction.steps ?? []) {
           if (step.type === 'model_output') {
@@ -196,6 +214,7 @@ export async function generateTextWithSearch(options: {
         return {
           text: interaction.output_text ?? '',
           citations,
+          model: targetModel,
         };
       };
 
@@ -232,35 +251,40 @@ export async function synthesizeVoiceWav(options: {
       const apiKey = getKeyFromAccount(acc);
       const audioAi = createGeminiAudioClient(apiKey);
       const cleanStyle = options.deliveryStyle?.trim();
-      const interaction = await audioAi.interactions.create({
-        model,
-        input: [
-          {
-            type: 'text',
-            text: options.text,
-            ...(cleanStyle
-              ? {
-                  annotations: [
-                    {
-                      type: 'speech_metadata' as const,
-                      style: cleanStyle,
-                    },
-                  ],
-                }
-              : {}),
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
+      const signal = getActiveAbortSignal();
+      throwIfAborted(signal);
+      const interaction = await audioAi.interactions.create(
+        {
+          model,
+          input: [
             {
-              language: 'en-US',
-              voice: options.voice,
+              type: 'text',
+              text: options.text,
+              ...(cleanStyle
+                ? {
+                    annotations: [
+                      {
+                        type: 'speech_metadata' as const,
+                        style: cleanStyle,
+                      },
+                    ],
+                  }
+                : {}),
             },
           ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: 'en-US',
+                voice: options.voice,
+              },
+            ],
+          },
+          store: false,
         },
-        store: false,
-      });
+        signal ? { signal } : undefined,
+      );
 
       const audio = interaction.output_audio;
       if (!audio?.data) {
@@ -328,15 +352,20 @@ export async function generateImageWithGeminiAccount(options: {
   }
   inputBlocks.push({ type: 'text', text: options.prompt });
 
-  const interaction = await ai.interactions.create({
-    model,
-    input: inputBlocks.length === 1 ? options.prompt : inputBlocks,
-    response_format: {
-      type: 'image',
-      aspect_ratio: options.aspectRatio,
+  const signal = getActiveAbortSignal();
+  throwIfAborted(signal);
+  const interaction = await ai.interactions.create(
+    {
+      model,
+      input: inputBlocks.length === 1 ? options.prompt : inputBlocks,
+      response_format: {
+        type: 'image',
+        aspect_ratio: options.aspectRatio,
+      },
+      store: false,
     },
-    store: false,
-  });
+    signal ? { signal } : undefined,
+  );
 
   const img = interaction.output_image;
   if (!img?.data) {
@@ -360,6 +389,8 @@ export async function generateVideo5sWithGeminiAccount(options: {
   const mediaBetaAi = createGeminiMediaBetaClient(apiKey);
   const model = 'gemini-omni-1.2-flash';
 
+  const signal = getActiveAbortSignal();
+  throwIfAborted(signal);
   const interaction = await mediaBetaAi.interactions.create(
     {
       model,
@@ -384,7 +415,7 @@ export async function generateVideo5sWithGeminiAccount(options: {
         resolution: '360p',
       },
     },
-    { timeout: 300_000 },
+    { timeout: 300_000, ...(signal ? { signal } : {}) },
   );
 
   const videoPart = interaction.output_video;
@@ -401,6 +432,7 @@ export async function generateVideo5sWithGeminiAccount(options: {
     }
     const upstream = await fetch(parsedUri, {
       headers: { 'x-goog-api-key': apiKey },
+      signal: combineSignals(AbortSignal.timeout(60_000), signal),
     });
     if (!upstream.ok) {
       throw new Error(`Video download failed: HTTP ${upstream.status}`);
